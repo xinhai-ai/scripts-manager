@@ -1,12 +1,22 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextRequest } from 'next/server';
+import { handleApiError, jsonNoStore } from '@/lib/api-response';
+import { requireAdminApi } from '@/lib/dal';
 import { prisma } from '@/lib/prisma';
+import {
+  createScriptSchema,
+  updateScriptSchema,
+  uuidSchema,
+} from '@/lib/validators';
 
 export async function GET(request: NextRequest) {
-  try {
-    const { searchParams } = new URL(request.url);
-    const id = searchParams.get('id');
+  const auth = await requireAdminApi(request);
+  if ('response' in auth) return auth.response;
 
-    if (id) {
+  try {
+    const idParam = request.nextUrl.searchParams.get('id');
+
+    if (idParam !== null) {
+      const id = uuidSchema.parse(idParam);
       const script = await prisma.script.findUnique({
         where: { id },
         include: {
@@ -18,13 +28,13 @@ export async function GET(request: NextRequest) {
       });
 
       if (!script) {
-        return NextResponse.json(
-          { error: 'Script not found' },
+        return jsonNoStore(
+          { error: 'Script not found', code: 'NOT_FOUND' },
           { status: 404 }
         );
       }
 
-      return NextResponse.json(script);
+      return jsonNoStore(script);
     }
 
     const scripts = await prisma.script.findMany({
@@ -37,105 +47,91 @@ export async function GET(request: NextRequest) {
       },
     });
 
-    return NextResponse.json(scripts);
+    return jsonNoStore(scripts);
   } catch (error) {
-    console.error('Error fetching scripts:', error);
-    return NextResponse.json(
-      { error: 'Internal server error' },
-      { status: 500 }
-    );
+    return handleApiError(error, 'scripts/get');
   }
 }
 
 export async function POST(request: NextRequest) {
+  const auth = await requireAdminApi(request);
+  if ('response' in auth) return auth.response;
+
   try {
     const body = await request.json();
-    const { name, description, content, categoryId, requireAdmin, bypassExecutionPolicy } = body;
-
-    if (!name || !content) {
-      return NextResponse.json(
-        { error: 'Name and content are required' },
-        { status: 400 }
-      );
-    }
+    const data = createScriptSchema.parse(body);
 
     const script = await prisma.script.create({
       data: {
-        name,
-        description: description || '',
-        content,
-        categoryId: categoryId || null,
-        requireAdmin: requireAdmin === true,
-        bypassExecutionPolicy: bypassExecutionPolicy !== false,
+        name: data.name,
+        description: data.description ?? '',
+        content: data.content,
+        categoryId: data.categoryId ?? null,
+        requireAdmin: data.requireAdmin,
+        bypassExecutionPolicy: data.bypassExecutionPolicy,
+      },
+      include: {
+        _count: {
+          select: { usages: true },
+        },
+        category: true,
       },
     });
 
-    return NextResponse.json(script, { status: 201 });
+    return jsonNoStore(script, { status: 201 });
   } catch (error) {
-    console.error('Error creating script:', error);
-    return NextResponse.json(
-      { error: 'Internal server error' },
-      { status: 500 }
-    );
+    return handleApiError(error, 'scripts/post');
   }
 }
 
 export async function PATCH(request: NextRequest) {
+  const auth = await requireAdminApi(request);
+  if ('response' in auth) return auth.response;
+
   try {
     const body = await request.json();
-    const { id, name, description, content, categoryId, requireAdmin, bypassExecutionPolicy } = body;
-
-    if (!id) {
-      return NextResponse.json(
-        { error: 'Script ID is required' },
-        { status: 400 }
-      );
-    }
+    const data = updateScriptSchema.parse(body);
+    const id = uuidSchema.parse(data.id);
 
     const script = await prisma.script.update({
       where: { id },
       data: {
-        ...(name && { name }),
-        ...(description !== undefined && { description }),
-        ...(content && { content }),
-        ...(categoryId !== undefined && { categoryId }),
-        ...(requireAdmin !== undefined && { requireAdmin }),
-        ...(bypassExecutionPolicy !== undefined && { bypassExecutionPolicy }),
+        ...(data.name !== undefined && { name: data.name }),
+        ...(data.description !== undefined && { description: data.description }),
+        ...(data.content !== undefined && { content: data.content }),
+        ...(data.categoryId !== undefined && { categoryId: data.categoryId }),
+        ...(data.requireAdmin !== undefined && { requireAdmin: data.requireAdmin }),
+        ...(data.bypassExecutionPolicy !== undefined && {
+          bypassExecutionPolicy: data.bypassExecutionPolicy,
+        }),
+      },
+      include: {
+        _count: {
+          select: { usages: true },
+        },
+        category: true,
       },
     });
 
-    return NextResponse.json(script);
+    return jsonNoStore(script);
   } catch (error) {
-    console.error('Error updating script:', error);
-    return NextResponse.json(
-      { error: 'Internal server error' },
-      { status: 500 }
-    );
+    return handleApiError(error, 'scripts/patch');
   }
 }
 
 export async function DELETE(request: NextRequest) {
-  try {
-    const { searchParams } = new URL(request.url);
-    const id = searchParams.get('id');
+  const auth = await requireAdminApi(request);
+  if ('response' in auth) return auth.response;
 
-    if (!id) {
-      return NextResponse.json(
-        { error: 'Script ID is required' },
-        { status: 400 }
-      );
-    }
+  try {
+    const id = uuidSchema.parse(request.nextUrl.searchParams.get('id'));
 
     await prisma.script.delete({
       where: { id },
     });
 
-    return NextResponse.json({ success: true });
+    return jsonNoStore({ success: true });
   } catch (error) {
-    console.error('Error deleting script:', error);
-    return NextResponse.json(
-      { error: 'Internal server error' },
-      { status: 500 }
-    );
+    return handleApiError(error, 'scripts/delete');
   }
 }

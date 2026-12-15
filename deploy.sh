@@ -1,134 +1,199 @@
-#!/bin/bash
+#!/usr/bin/env bash
 
-# 脚本管理器部署脚本
-# 用于首次在服务器上设置项目
-
-set -e
+# Scripts Manager production deployment helper
+set -euo pipefail
 
 echo "=========================================="
-echo "  Scripts Manager 部署脚本"
+echo "  Scripts Manager Deployment Script"
 echo "=========================================="
 echo ""
 
-# 检查是否为 root 用户
-if [ "$EUID" -ne 0 ]; then
-    echo "请使用 root 或 sudo 运行此脚本"
-    exit 1
+if [ "${EUID}" -ne 0 ]; then
+  echo "Error: Please run this script as root or with sudo." >&2
+  exit 1
 fi
 
-# 安装 Docker（如果未安装）
-if ! command -v docker &> /dev/null; then
-    echo "安装 Docker..."
-    curl -fsSL https://get.docker.com | sh
-    systemctl enable docker
-    systemctl start docker
-    echo "Docker 安装完成"
+# Install Docker if missing
+if ! command -v docker >/dev/null 2>&1; then
+  echo "Installing Docker..."
+  curl -fsSL https://get.docker.com | sh
+  systemctl enable docker
+  systemctl start docker
+  echo "Docker installed."
 else
-    echo "Docker 已安装"
+  echo "Docker is already installed."
 fi
 
-# 安装 Docker Compose（如果未安装）
-if ! command -v docker-compose &> /dev/null; then
-    echo "安装 Docker Compose..."
-    curl -L "https://github.com/docker/compose/releases/latest/download/docker-compose-$(uname -s)-$(uname -m)" -o /usr/local/bin/docker-compose
+# Detect modern `docker compose` plugin or fallback to `docker-compose`
+if docker compose version >/dev/null 2>&1; then
+  COMPOSE_CMD=(docker compose)
+elif command -v docker-compose >/dev/null 2>&1; then
+  COMPOSE_CMD=(docker-compose)
+else
+  echo "Installing Docker Compose plugin..."
+  if command -v apt-get >/dev/null 2>&1; then
+    apt-get update && apt-get install -y docker-compose-plugin
+    COMPOSE_CMD=(docker compose)
+  else
+    curl -fsSL "https://github.com/docker/compose/releases/latest/download/docker-compose-$(uname -s)-$(uname -m)" \
+      -o /usr/local/bin/docker-compose
     chmod +x /usr/local/bin/docker-compose
-    echo "Docker Compose 安装完成"
-else
-    echo "Docker Compose 已安装"
+    COMPOSE_CMD=(docker-compose)
+  fi
 fi
 
-# 创建项目目录
 PROJECT_DIR="/opt/scripts-manager"
-echo "创建项目目录: $PROJECT_DIR"
-mkdir -p $PROJECT_DIR
-cd $PROJECT_DIR
+echo "Using project directory: ${PROJECT_DIR}"
+mkdir -p "${PROJECT_DIR}"
+cd "${PROJECT_DIR}"
 
-# 克隆或更新仓库
 if [ ! -d ".git" ]; then
-    echo "请输入 Git 仓库地址:"
-    read GIT_REPO
-    git clone $GIT_REPO .
+  read -r -p "Git repository URL: " GIT_REPO
+  if [ -z "${GIT_REPO}" ]; then
+    echo "Error: Git repository URL cannot be empty." >&2
+    exit 1
+  fi
+  git clone "${GIT_REPO}" .
 else
-    echo "Git 仓库已存在，同步最新代码..."
-    git fetch origin
-    git reset --hard origin/main
-    git pull origin main
-    echo "代码同步完成"
+  echo "Repository already exists, syncing latest origin/main..."
+  git fetch origin main
+  git reset --hard origin/main
 fi
 
-# 创建 .env 文件
+is_weak_password() {
+  local lower
+  lower="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+  case "${lower}" in
+    ""|admin|admin123|password|123456|12345678|your-password-here)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
 if [ ! -f ".env" ]; then
+  echo ""
+  echo "Creating .env configuration..."
+
+  APP_URL=""
+  while true; do
+    read -r -p "Application URL (e.g. https://scripts.example.com): " APP_URL
+    if [[ "${APP_URL}" =~ ^https?://[^[:space:]]+$ ]]; then
+      break
+    fi
+    echo "Please enter a valid http:// or https:// URL."
+  done
+
+  ADMIN_PASSWORD=""
+  ADMIN_PASSWORD_CONFIRM=""
+  while true; do
+    read -r -s -p "Admin password (min 8 characters, input hidden): " ADMIN_PASSWORD
     echo ""
-    echo "创建 .env 配置文件..."
-    echo "请输入配置信息:"
+    if [ "${#ADMIN_PASSWORD}" -lt 8 ]; then
+      echo "Password must be at least 8 characters long."
+      continue
+    fi
+    if is_weak_password "${ADMIN_PASSWORD}"; then
+      echo "Password is too weak. Please choose a stronger password."
+      continue
+    fi
+    read -r -s -p "Confirm admin password: " ADMIN_PASSWORD_CONFIRM
+    echo ""
+    if [ "${ADMIN_PASSWORD}" != "${ADMIN_PASSWORD_CONFIRM}" ]; then
+      echo "Passwords do not match. Please try again."
+      continue
+    fi
+    break
+  done
+  unset ADMIN_PASSWORD_CONFIRM
 
-    echo -n "应用域名 (例如: https://scripts.yourdomain.com): "
-    read APP_URL
+  JWT_SECRET="$(openssl rand -hex 32)"
 
-    echo -n "管理员密码 (留空使用默认 admin123): "
-    read ADMIN_PASSWORD
-    ADMIN_PASSWORD=${ADMIN_PASSWORD:-admin123}
+  ADMIN_PASSWORD_HASH=""
+  if command -v node >/dev/null 2>&1 && [ -f "scripts/hash-password.mjs" ]; then
+    echo "Hashing admin password with Node scrypt..."
+    ADMIN_PASSWORD_HASH="$(printf '%s\n' "${ADMIN_PASSWORD}" | node scripts/hash-password.mjs --raw)"
+  elif [ -f "scripts/hash-password.mjs" ]; then
+    echo "Hashing admin password using node:22-alpine container..."
+    ADMIN_PASSWORD_HASH="$(printf '%s\n' "${ADMIN_PASSWORD}" | docker run --rm -i -v "${PROJECT_DIR}/scripts/hash-password.mjs:/hash-password.mjs:ro" node:22-alpine node /hash-password.mjs --raw)"
+  fi
 
-    # 生成随机 JWT Secret
-    JWT_SECRET=$(openssl rand -hex 32)
-
+  umask 077
+  if [ -n "${ADMIN_PASSWORD_HASH}" ]; then
     cat > .env <<EOF
-# Application URL
-APP_URL=$APP_URL
+# Application URL (used for signed script & download links)
+APP_URL=${APP_URL}
 
-# Admin password
-ADMIN_PASSWORD=$ADMIN_PASSWORD
+# Scrypt password hash (single-quoted so Docker Compose does not expand '$')
+ADMIN_PASSWORD_HASH='${ADMIN_PASSWORD_HASH}'
 
-# JWT secret (auto-generated)
-JWT_SECRET=$JWT_SECRET
+# High-entropy JWT secret (auto-generated)
+JWT_SECRET=${JWT_SECRET}
+
+# Set to true when running behind Nginx/Caddy that sets X-Real-IP / X-Forwarded-For
+TRUST_PROXY=true
+
+# Upload size limit in bytes (default: 50 MB)
+MAX_UPLOAD_SIZE_BYTES=52428800
+
+# Default signed URL lifetime in seconds (default: 3600 = 1 hour)
+SIGNED_URL_TTL_SECONDS=3600
+
+# Keep false in production so script/file execution requires signed links
+ALLOW_PUBLIC_SCRIPT_ACCESS=false
 EOF
+  else
+    # Fallback: write securely with mode 600 without echoing password
+    {
+      printf '# Application URL (used for signed script & download links)\n'
+      printf 'APP_URL=%s\n\n' "${APP_URL}"
+      printf '# Admin password (consider replacing with ADMIN_PASSWORD_HASH via npm run hash-password)\n'
+      printf "ADMIN_PASSWORD='%s'\n\n" "${ADMIN_PASSWORD//\'/\'\\\'\'}"
+      printf '# High-entropy JWT secret (auto-generated)\n'
+      printf 'JWT_SECRET=%s\n\n' "${JWT_SECRET}"
+      printf 'TRUST_PROXY=true\n'
+      printf 'MAX_UPLOAD_SIZE_BYTES=52428800\n'
+      printf 'SIGNED_URL_TTL_SECONDS=3600\n'
+      printf 'ALLOW_PUBLIC_SCRIPT_ACCESS=false\n'
+    } > .env
+  fi
 
-    echo ".env 文件创建完成"
+  unset ADMIN_PASSWORD
+  unset ADMIN_PASSWORD_HASH
+  chmod 600 .env
+  echo ".env created with mode 600."
 else
-    echo ".env 文件已存在，跳过创建"
+  chmod 600 .env
+  echo ".env already exists, preserving existing configuration (permissions set to 600)."
 fi
 
-# 创建数据目录并设置权限（UID 1001 是 Docker 容器中的 nextjs 用户）
+# Prepare persistent data & uploads directories for UID/GID 1001 (nextjs:nodejs)
 mkdir -p data uploads
-chmod -R 755 data uploads
+chmod 700 data uploads
 chown -R 1001:1001 data uploads
 
-# 清理 Docker 构建缓存（确保使用最新代码）
 echo ""
-echo "清理 Docker 构建缓存..."
-docker builder prune -af || true
+echo "Building container image..."
+"${COMPOSE_CMD[@]}" build
 
-# 先构建新镜像
 echo ""
-echo "构建新容器镜像..."
-docker-compose build
+echo "Starting container..."
+"${COMPOSE_CMD[@]}" up -d --remove-orphans
 
-# 停止旧容器
 echo ""
-echo "停止旧容器（如果存在）..."
-docker-compose down
-
-# 启动新容器
-echo ""
-echo "启动新容器..."
-docker-compose up -d
-
-# 清理旧镜像
-echo ""
-echo "清理旧的 Docker 镜像..."
-docker image prune -af || true
+echo "Pruning dangling Docker images..."
+docker image prune -f || true
 
 echo ""
 echo "=========================================="
-echo "  部署完成！"
+echo "  Deployment Complete!"
 echo "=========================================="
 echo ""
-echo "应用地址: $APP_URL"
-echo "管理员密码: $ADMIN_PASSWORD"
-echo ""
-echo "有用的命令:"
-echo "  查看日志: docker-compose logs -f"
-echo "  重启服务: docker-compose restart"
-echo "  停止服务: docker-compose down"
-echo "  更新代码: cd /opt/scripts-manager && git pull && docker-compose up -d --build --no-cache"
+echo "Service listens on 127.0.0.1:3000 (configure Nginx/Caddy with TLS in front of it)."
+echo "Useful commands:"
+echo "  Logs:    ${COMPOSE_CMD[*]} logs -f"
+echo "  Restart: ${COMPOSE_CMD[*]} restart"
+echo "  Stop:    ${COMPOSE_CMD[*]} down"
 echo ""

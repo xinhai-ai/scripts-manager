@@ -1,62 +1,65 @@
-import { NextRequest, NextResponse } from 'next/server';
-import { createToken } from '@/lib/auth';
-import { getSalt } from '@/lib/salt';
-import crypto from 'crypto';
-import { promisify } from 'util';
+import { NextRequest } from 'next/server';
+import { handleApiError, jsonNoStore } from '@/lib/api-response';
+import {
+  AUTH_COOKIE_NAME,
+  createToken,
+  getAuthCookieOptions,
+  verifyAdminPassword,
+} from '@/lib/auth';
+import { verifySameOrigin } from '@/lib/dal';
+import { checkRateLimit, extractClientIp, resetRateLimit } from '@/lib/rate-limit';
+import { loginSchema } from '@/lib/validators';
 
-const pbkdf2 = promisify(crypto.pbkdf2);
-
-/**
- * 使用 PBKDF2 算法对密码进行加盐哈希（服务器端）
- */
-async function hashPassword(
-  password: string,
-  salt: string,
-  iterations: number = 100000
-): Promise<string> {
-  const derivedKey = await pbkdf2(password, salt, iterations, 32, 'sha256');
-  return derivedKey.toString('hex');
-}
+const LOGIN_RATE_LIMIT = {
+  limit: 5,
+  windowMs: 15 * 60 * 1000,
+  blockDurationMs: 15 * 60 * 1000,
+};
 
 export async function POST(request: NextRequest) {
+  if (!verifySameOrigin(request)) {
+    return jsonNoStore(
+      { error: 'Forbidden: cross-origin request rejected', code: 'CSRF_REJECTED' },
+      { status: 403 }
+    );
+  }
+
+  const rateLimitKey = `login:${extractClientIp(request.headers)}`;
+  const rate = checkRateLimit(rateLimitKey, LOGIN_RATE_LIMIT);
+
+  if (!rate.allowed) {
+    return jsonNoStore(
+      {
+        error: 'Too many login attempts',
+        code: 'RATE_LIMITED',
+        retryAfterSeconds: rate.retryAfterSeconds,
+      },
+      {
+        status: 429,
+        headers: { 'Retry-After': String(rate.retryAfterSeconds) },
+      }
+    );
+  }
+
   try {
     const body = await request.json();
-    const { passwordHash } = body;
+    const { password } = loginSchema.parse(body);
 
-    // 获取自动生成并持久化的 salt
-    const salt = getSalt();
-
-    // 对环境变量中的明文密码进行加盐哈希
-    const expectedHash = await hashPassword(process.env.ADMIN_PASSWORD || '', salt);
-
-    // 比较客户端发送的哈希值和服务器计算的哈希值
-    if (passwordHash === expectedHash) {
-      const token = await createToken();
-
-      const response = NextResponse.json({
-        success: true,
-        token,
-      });
-
-      response.cookies.set('auth-token', token, {
-        httpOnly: true,
-        secure: process.env.NODE_ENV === 'production',
-        sameSite: 'lax',
-        maxAge: 60 * 60 * 24,
-      });
-
-      return response;
+    const isValid = await verifyAdminPassword(password);
+    if (!isValid) {
+      return jsonNoStore(
+        { error: 'Invalid password', code: 'INVALID_CREDENTIALS' },
+        { status: 401 }
+      );
     }
 
-    return NextResponse.json(
-      { error: 'Invalid password' },
-      { status: 401 }
-    );
+    resetRateLimit(rateLimitKey);
+    const { token } = await createToken();
+
+    const response = jsonNoStore({ success: true });
+    response.cookies.set(AUTH_COOKIE_NAME, token, getAuthCookieOptions());
+    return response;
   } catch (error) {
-    console.error('Login error:', error);
-    return NextResponse.json(
-      { error: 'Internal server error' },
-      { status: 500 }
-    );
+    return handleApiError(error, 'auth/login');
   }
 }

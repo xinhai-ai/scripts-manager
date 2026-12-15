@@ -1,14 +1,41 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { after, NextRequest, NextResponse } from 'next/server';
+import {
+  allowPublicScriptAccess,
+  getAppUrl,
+  getDefaultSignedUrlTtlSeconds,
+} from '@/lib/env';
+import {
+  encodePowerShellCommand,
+  isValidUuid,
+  PS_TLS_PREAMBLE,
+  psSingleQuote,
+} from '@/lib/powershell';
 import { prisma } from '@/lib/prisma';
+import { checkRateLimit, extractClientIp } from '@/lib/rate-limit';
+import {
+  buildSignedUrlWithExp,
+  createSignatureWithExp,
+  verifySignature,
+} from '@/lib/signing';
 
-function generateScriptWrapper(script: {
-  content: string;
-  requireAdmin: boolean;
-  bypassExecutionPolicy: boolean;
-}, baseUrl: string, scriptId: string) {
-  let finalScript = '';
+const TEXT_HEADERS = {
+  'Content-Type': 'text/plain; charset=utf-8',
+  'X-Content-Type-Options': 'nosniff',
+  'Cache-Control': 'no-store',
+};
 
-  // 添加执行策略绕过
+function generateScriptWrapper(
+  script: {
+    id: string;
+    content: string;
+    requireAdmin: boolean;
+    bypassExecutionPolicy: boolean;
+  },
+  baseUrl: string,
+  effectiveExp: number
+): string {
+  let finalScript = `# PowerShell Script Wrapper\n${PS_TLS_PREAMBLE}\n\n`;
+
   if (script.bypassExecutionPolicy) {
     finalScript += `# Bypass Execution Policy
 Set-ExecutionPolicy Bypass -Scope Process -Force
@@ -16,64 +43,84 @@ Set-ExecutionPolicy Bypass -Scope Process -Force
 `;
   }
 
-  // 添加管理员权限检查和自动提权
   if (script.requireAdmin) {
+    const signedScriptUrl = buildSignedUrlWithExp(
+      baseUrl,
+      `/api/run/${script.id}`,
+      `run:${script.id}`,
+      effectiveExp
+    );
+    const innerCommand = `[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; iex (irm ${psSingleQuote(signedScriptUrl)})`;
+    const encodedCommand = encodePowerShellCommand(innerCommand);
+
     finalScript += `# Check and Request Admin Rights
-if (-NOT ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole] "Administrator")) {
-    Write-Host ""
-    Write-Host "========================================" -ForegroundColor Yellow
-    Write-Host "  Requesting Administrator Rights" -ForegroundColor Yellow
-    Write-Host "========================================" -ForegroundColor Yellow
-    Write-Host ""
-    Write-Host "This script requires administrator privileges." -ForegroundColor Cyan
-    Write-Host "Restarting with elevated permissions..." -ForegroundColor Cyan
-    Write-Host ""
-    \$scriptUrl = "${baseUrl}/api/run/${scriptId}"
-    \$command = "iex (irm \$scriptUrl)"
+if (-NOT ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole] 'Administrator')) {
+    Write-Host ''
+    Write-Host '========================================' -ForegroundColor Yellow
+    Write-Host '  Requesting Administrator Rights' -ForegroundColor Yellow
+    Write-Host '========================================' -ForegroundColor Yellow
+    Write-Host ''
+    Write-Host 'This script requires administrator privileges.' -ForegroundColor Cyan
+    Write-Host 'Restarting with elevated permissions...' -ForegroundColor Cyan
+    Write-Host ''
 
     try {
-        Start-Process powershell -Verb RunAs -ArgumentList "-NoExit", "-Command", \$command
+        Start-Process powershell -Verb RunAs -ArgumentList '-NoExit', '-EncodedCommand', ${psSingleQuote(encodedCommand)}
         return
     } catch {
-        Write-Host "Failed to request administrator rights: \$_" -ForegroundColor Red
-        Write-Host ""
-        Write-Host "Please manually run PowerShell as Administrator and try again." -ForegroundColor Yellow
+        Write-Host ('Failed to request administrator rights: ' + $_) -ForegroundColor Red
+        Write-Host ''
+        Write-Host 'Please manually run PowerShell as Administrator and try again.' -ForegroundColor Yellow
         return
     }
 }
 
-Write-Host "Running with administrator privileges" -ForegroundColor Green
-Write-Host ""
+Write-Host 'Running with administrator privileges' -ForegroundColor Green
+Write-Host ''
 
 `;
   }
 
-  // 添加域名常量
+  const fileSig = createSignatureWithExp('file:*', effectiveExp);
+
   finalScript += `# Domain Configuration
-\$domain = "${baseUrl}"
+$domain = ${psSingleQuote(baseUrl)}
 
-`;
+# Helper Functions
+$scriptFileExp = ${psSingleQuote(String(fileSig.exp))}
+$scriptFileSig = ${psSingleQuote(fileSig.sig)}
 
-  // 添加辅助函数
-  finalScript += `# Helper Functions
 function Download-File {
     param(
-        [string]\$Url,
-        [string]\$OutputPath
+        [Parameter(Mandatory = $true)]
+        [string]$Url,
+        [Parameter(Mandatory = $true)]
+        [string]$OutputPath
     )
     try {
-        Write-Host "Downloading from \$Url..." -ForegroundColor Cyan
-        Invoke-WebRequest -Uri \$Url -OutFile \$OutputPath -UseBasicParsing
-        Write-Host "Downloaded to \$OutputPath" -ForegroundColor Green
+        Write-Host ('Downloading from ' + $Url + '...') -ForegroundColor Cyan
+        $invokeParams = @{
+            Uri     = $Url
+            OutFile = $OutputPath
+        }
+        if ($PSVersionTable.PSVersion.Major -lt 6) {
+            $invokeParams['UseBasicParsing'] = $true
+        }
+        $filesPrefix = $domain + '/api/files/'
+        if ($Url.StartsWith($filesPrefix, [System.StringComparison]::OrdinalIgnoreCase) -and ($Url -notmatch '(^|[?&])sig=')) {
+            $invokeParams['Headers'] = @{
+                'X-File-Exp' = $scriptFileExp
+                'X-File-Sig' = $scriptFileSig
+            }
+        }
+        Invoke-WebRequest @invokeParams
+        Write-Host ('Downloaded to ' + $OutputPath) -ForegroundColor Green
     } catch {
-        Write-Host "Download failed: \$_" -ForegroundColor Red
+        Write-Host ('Download failed: ' + $_) -ForegroundColor Red
     }
 }
 
-`;
-
-  // 添加用户脚本
-  finalScript += `# User Script
+# User Script
 ${script.content}
 `;
 
@@ -87,48 +134,109 @@ export async function GET(
   try {
     const { id } = await params;
 
-    const script = await prisma.script.findUnique({
-      where: { id },
-    });
-
-    if (!script) {
-      return NextResponse.json(
-        { error: 'Script not found' },
-        { status: 404 }
+    if (!isValidUuid(id)) {
+      return new NextResponse(
+        `Write-Host ${psSingleQuote('Invalid script ID format.')} -ForegroundColor Red\n`,
+        {
+          status: 400,
+          headers: TEXT_HEADERS,
+        }
       );
     }
 
-    const forwardedFor = request.headers.get('x-forwarded-for');
-    const realIp = request.headers.get('x-real-ip');
+    const ip = extractClientIp(request.headers);
+    const rate = checkRateLimit(`run:${ip}`, {
+      limit: 120,
+      windowMs: 60_000,
+    });
 
-    // 提取真实客户端IP（X-Forwarded-For中的第一个IP）
-    let ip = 'unknown';
-    if (forwardedFor) {
-      ip = forwardedFor.split(',')[0].trim();
-    } else if (realIp) {
-      ip = realIp;
+    if (!rate.allowed) {
+      return new NextResponse(
+        `Write-Host ${psSingleQuote('Too many requests. Please try again later.')} -ForegroundColor Red\n`,
+        {
+          status: 429,
+          headers: {
+            ...TEXT_HEADERS,
+            'Retry-After': String(rate.retryAfterSeconds),
+          },
+        }
+      );
     }
 
-    await prisma.scriptUsage.create({
-      data: {
-        scriptId: id,
-        ip,
+    const { searchParams } = request.nextUrl;
+    const expParam = searchParams.get('exp');
+    const sigParam = searchParams.get('sig');
+
+    let effectiveExp: number;
+    const verification = verifySignature(`run:${id}`, expParam, sigParam);
+
+    if (verification.valid) {
+      effectiveExp = verification.exp;
+    } else if (allowPublicScriptAccess()) {
+      effectiveExp = Math.floor(Date.now() / 1000) + getDefaultSignedUrlTtlSeconds();
+    } else {
+      const reasonMsg =
+        verification.reason === 'expired'
+          ? 'This temporary link has expired. Please generate a new command from the admin panel.'
+          : 'Unauthorized: a valid temporary signature is required.';
+
+      return new NextResponse(
+        `Write-Host ${psSingleQuote(reasonMsg)} -ForegroundColor Red\n`,
+        {
+          status: 401,
+          headers: TEXT_HEADERS,
+        }
+      );
+    }
+
+    const script = await prisma.script.findUnique({
+      where: { id },
+      select: {
+        id: true,
+        content: true,
+        requireAdmin: true,
+        bypassExecutionPolicy: true,
       },
     });
 
-    const baseUrl = process.env.APP_URL || `${request.headers.get('x-forwarded-proto') || 'http'}://${request.headers.get('host') || 'localhost:3000'}`;
-    const finalScript = generateScriptWrapper(script, baseUrl, id);
+    if (!script) {
+      return new NextResponse(
+        `Write-Host ${psSingleQuote('Script not found.')} -ForegroundColor Red\n`,
+        {
+          status: 404,
+          headers: TEXT_HEADERS,
+        }
+      );
+    }
+
+    const clientIp = ip;
+    after(async () => {
+      try {
+        await prisma.scriptUsage.create({
+          data: {
+            scriptId: script.id,
+            ip: clientIp,
+          },
+        });
+      } catch (err) {
+        console.error('[api:run] Failed to record script usage:', err);
+      }
+    });
+
+    const baseUrl = getAppUrl();
+    const finalScript = generateScriptWrapper(script, baseUrl, effectiveExp);
 
     return new NextResponse(finalScript, {
-      headers: {
-        'Content-Type': 'text/plain; charset=utf-8',
-      },
+      headers: TEXT_HEADERS,
     });
   } catch (error) {
-    console.error('Error fetching script:', error);
-    return NextResponse.json(
-      { error: 'Internal server error' },
-      { status: 500 }
+    console.error('[api:run] Error delivering script:', error);
+    return new NextResponse(
+      `Write-Host ${psSingleQuote('Internal server error while loading script.')} -ForegroundColor Red\n`,
+      {
+        status: 500,
+        headers: TEXT_HEADERS,
+      }
     );
   }
 }

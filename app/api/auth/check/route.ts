@@ -1,14 +1,12 @@
-import { NextRequest, NextResponse } from 'next/server';
-import { getTokenFromRequest, verifyToken } from '@/lib/auth';
+import { NextRequest } from 'next/server';
+import { handleApiError, jsonNoStore } from '@/lib/api-response';
+import { getAdminSessionFromRequest } from '@/lib/dal';
 
 export async function GET(request: NextRequest) {
-  const token = getTokenFromRequest(request);
-
-  if (!token) {
-    return NextResponse.json({ authenticated: false });
+  try {
+    const session = await getAdminSessionFromRequest(request);
+    return jsonNoStore({ authenticated: Boolean(session) });
+  } catch (error) {
+    return handleApiError(error, 'auth/check');
   }
-
-  const isValid = await verifyToken(token);
-
-  return NextResponse.json({ authenticated: isValid });
 }

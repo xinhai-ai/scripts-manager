@@ -17,6 +17,8 @@ model Category {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
   scripts   Script[]
+
+  @@index([order])
 }
 
 model Script {
@@ -31,6 +33,9 @@ model Script {
   createdAt              DateTime      @default(now())
   updatedAt              DateTime      @updatedAt
   usages                 ScriptUsage[]
+
+  @@index([categoryId])
+  @@index([updatedAt])
 }
 
 model ScriptUsage {
@@ -39,13 +44,26 @@ model ScriptUsage {
   script    Script   @relation(fields: [scriptId], references: [id], onDelete: Cascade)
   timestamp DateTime @default(now())
   ip        String?
+
+  @@index([scriptId])
+  @@index([timestamp])
 }
 
 model UploadedFile {
-  id          String   @id @default(uuid())
-  filename    String
+  id           String   @id @default(uuid())
+  filename     String
   originalName String
-  mimeType    String
-  size        Int
-  createdAt   DateTime @default(now())
+  mimeType     String
+  size         Int
+  createdAt    DateTime @default(now())
+
+  @@index([createdAt])
+}
+
+model RevokedToken {
+  jti       String   @id
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  @@index([expiresAt])
 }

@@ -3,7 +3,6 @@
 import { useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { useLanguage } from '@/contexts/LanguageContext';
-import { hashPassword } from '@/lib/crypto';
 
 export default function LoginPage() {
   const [password, setPassword] = useState('');
@@ -12,33 +11,45 @@ export default function LoginPage() {
   const router = useRouter();
   const { t } = useLanguage();
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     setError('');
     setLoading(true);
 
     try {
-      // 1. 获取服务器的 salt
-      const saltResponse = await fetch('/api/auth/salt');
-      if (!saltResponse.ok) {
-        throw new Error('Failed to get salt');
-      }
-      const { salt } = await saltResponse.json();
-
-      // 2. 对密码进行加盐哈希（PBKDF2）
-      const passwordHash = await hashPassword(password, salt);
-
-      // 3. 发送哈希值到服务器进行验证
       const response = await fetch('/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ passwordHash }),
+        body: JSON.stringify({ password }),
       });
 
       if (response.ok) {
         router.push('/admin');
-      } else {
+        router.refresh();
+        return;
+      }
+
+      let data: { error?: string; retryAfterSeconds?: number } = {};
+      try {
+        data = await response.json();
+      } catch {
+        // Ignore non-JSON error body
+      }
+
+      if (response.status === 429) {
+        const retryHeader = response.headers.get('Retry-After');
+        const headerSeconds = retryHeader ? Number.parseInt(retryHeader, 10) : NaN;
+        const seconds =
+          typeof data.retryAfterSeconds === 'number' && Number.isFinite(data.retryAfterSeconds)
+            ? data.retryAfterSeconds
+            : Number.isFinite(headerSeconds)
+              ? headerSeconds
+              : 60;
+        setError(t('tooManyAttempts', { seconds }));
+      } else if (response.status === 401) {
         setError(t('invalidPassword'));
+      } else {
+        setError(data.error || t('errorOccurred'));
       }
     } catch {
       setError(t('errorOccurred'));
@@ -48,12 +59,12 @@ export default function LoginPage() {
   };
 
   return (
-    <div className="min-h-screen flex items-center justify-center bg-gray-50">
-      <div className="max-w-md w-full space-y-8 p-8 bg-white rounded-lg shadow">
+    <div className="min-h-screen flex items-center justify-center bg-gray-50 px-4">
+      <div className="max-w-md w-full space-y-8 p-8 bg-white rounded-lg shadow border border-gray-100">
         <div>
-          <h2 className="text-center text-3xl font-bold text-gray-900">
+          <h1 className="text-center text-3xl font-bold text-gray-900">
             {t('scriptsManager')}
-          </h2>
+          </h1>
           <p className="mt-2 text-center text-sm text-gray-600">
             {t('adminPasswordPrompt')}
           </p>
@@ -67,6 +78,7 @@ export default function LoginPage() {
               id="password"
               name="password"
               type="password"
+              autoComplete="current-password"
               required
               className="appearance-none relative block w-full px-3 py-2 border border-gray-300 placeholder-gray-500 text-gray-900 rounded-md focus:outline-none focus:ring-blue-500 focus:border-blue-500 focus:z-10 sm:text-sm"
               placeholder={t('password')}
@@ -76,7 +88,9 @@ export default function LoginPage() {
           </div>
 
           {error && (
-            <div className="text-red-600 text-sm text-center">{error}</div>
+            <div role="alert" className="text-red-600 text-sm text-center">
+              {error}
+            </div>
           )}
 
           <button

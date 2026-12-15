@@ -1,7 +1,12 @@
-import { NextResponse } from 'next/server';
+import { NextRequest } from 'next/server';
+import { handleApiError, jsonNoStore } from '@/lib/api-response';
+import { requireAdminApi } from '@/lib/dal';
 import { prisma } from '@/lib/prisma';
 
-export async function GET() {
+export async function GET(request: NextRequest) {
+  const auth = await requireAdminApi(request);
+  if ('response' in auth) return auth.response;
+
   try {
     const usages = await prisma.scriptUsage.findMany({
       include: {
@@ -14,15 +19,11 @@ export async function GET() {
       orderBy: {
         timestamp: 'desc',
       },
-      take: 100, // Limit to last 100 usages
+      take: 100,
     });
 
-    return NextResponse.json(usages);
+    return jsonNoStore(usages);
   } catch (error) {
-    console.error('Error fetching usage statistics:', error);
-    return NextResponse.json(
-      { error: 'Internal server error' },
-      { status: 500 }
-    );
+    return handleApiError(error, 'stats/get');
   }
 }
