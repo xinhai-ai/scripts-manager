@@ -12,6 +12,7 @@ import {
   parseScryptHash,
 } from '@/lib/env';
 import {
+  assertSafePowerShellUrl,
   encodePowerShellCommand,
   isValidUuid,
   psSingleQuote,
@@ -87,6 +88,25 @@ describe('lib/powershell', () => {
 
     expect(decoded).toBe(command);
     expect(encoded).toMatch(/^[A-Za-z0-9+/]+=*$/);
+  });
+
+  it('assertSafePowerShellUrl accepts clean signed URLs and rejects injectable characters', () => {
+    const valid =
+      'https://scripts.example.com:8443/api/run/550e8400-e29b-41d4-a716-446655440000?exp=1799999999&sig=AbC_123-xyz';
+    expect(assertSafePowerShellUrl(valid)).toBe(valid);
+
+    const unsafeUrls = [
+      "https://example.com/'; calc.exe; '",
+      'https://example.com/"$(calc)"',
+      'https://example.com/a b',
+      'https://example.com/$env:PATH',
+      'https://example.com/`nwhoami',
+      'https://example.com/;calc',
+      'javascript:alert(1)',
+    ];
+    for (const url of unsafeUrls) {
+      expect(() => assertSafePowerShellUrl(url)).toThrow(/Unsafe URL/);
+    }
   });
 
   it('isValidUuid accepts valid UUIDs and rejects malformed strings', () => {

@@ -5,7 +5,7 @@ import {
   getDefaultSignedUrlTtlSeconds,
 } from '@/lib/env';
 import {
-  encodePowerShellCommand,
+  assertSafePowerShellUrl,
   isValidUuid,
   PS_TLS_PREAMBLE,
   psSingleQuote,
@@ -44,14 +44,14 @@ Set-ExecutionPolicy Bypass -Scope Process -Force
   }
 
   if (script.requireAdmin) {
-    const signedScriptUrl = buildSignedUrlWithExp(
-      baseUrl,
-      `/api/run/${script.id}`,
-      `run:${script.id}`,
-      effectiveExp
+    const signedScriptUrl = assertSafePowerShellUrl(
+      buildSignedUrlWithExp(
+        baseUrl,
+        `/api/run/${script.id}`,
+        `run:${script.id}`,
+        effectiveExp
+      )
     );
-    const innerCommand = `[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; iex (irm ${psSingleQuote(signedScriptUrl)})`;
-    const encodedCommand = encodePowerShellCommand(innerCommand);
 
     finalScript += `# Check and Request Admin Rights
 if (-NOT ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole] 'Administrator')) {
@@ -65,7 +65,10 @@ if (-NOT ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdenti
     Write-Host ''
 
     try {
-        Start-Process powershell -Verb RunAs -ArgumentList '-NoExit', '-EncodedCommand', ${psSingleQuote(encodedCommand)}
+        $psExe = if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh' } else { 'powershell' }
+        $scriptUrl = ${psSingleQuote(signedScriptUrl)}
+        $elevatedCmd = "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Invoke-Expression (Invoke-RestMethod -Uri '$scriptUrl')"
+        Start-Process -FilePath $psExe -Verb RunAs -ArgumentList '-NoExit', '-Command', $elevatedCmd
         return
     } catch {
         Write-Host ('Failed to request administrator rights: ' + $_) -ForegroundColor Red
