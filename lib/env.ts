@@ -184,6 +184,17 @@ export function isTrustProxyEnabled(): boolean {
   return process.env.TRUST_PROXY === 'true';
 }
 
+/**
+ * When true, even the interactive menu entry points (`GET /` and `GET /s`)
+ * require a pre-signed URL generated from the admin panel.
+ * Defaults to false so PowerShell users can run `iex (irm https://domain)` directly
+ * from any terminal without opening the web UI, while the server automatically
+ * mints short-lived HMAC signatures for downstream menu/script/file requests.
+ */
+export function requireSignedEntry(): boolean {
+  return process.env.REQUIRE_SIGNED_ENTRY === 'true';
+}
+
 export function allowPublicScriptAccess(): boolean {
   return process.env.ALLOW_PUBLIC_SCRIPT_ACCESS === 'true';
 }

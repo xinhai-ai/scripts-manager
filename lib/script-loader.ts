@@ -1,5 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { allowPublicScriptAccess, getAppUrl, getDefaultSignedUrlTtlSeconds } from '@/lib/env';
+import {
+  allowPublicScriptAccess,
+  getAppUrl,
+  getDefaultSignedUrlTtlSeconds,
+  requireSignedEntry,
+} from '@/lib/env';
 import { PS_TLS_PREAMBLE, psSingleQuote } from '@/lib/powershell';
 import { checkRateLimit, extractClientIp } from '@/lib/rate-limit';
 import { buildSignedUrlWithExp, verifySignature } from '@/lib/signing';
@@ -34,19 +39,35 @@ export function generateLoaderScript(request: NextRequest): NextResponse {
     const { searchParams } = request.nextUrl;
     const expParam = searchParams.get('exp');
     const sigParam = searchParams.get('sig');
+    const hasSignatureParams = expParam !== null || sigParam !== null;
 
     let effectiveExp: number;
-    const verification = verifySignature('menu:loader', expParam, sigParam);
 
-    if (verification.valid) {
+    if (hasSignatureParams) {
+      // Explicit signature parameters must always be valid (never fall back on tampered/expired links)
+      const verification = verifySignature('menu:loader', expParam, sigParam);
+      if (!verification.valid) {
+        const reasonMsg =
+          verification.reason === 'expired'
+            ? 'This temporary link has expired. Please generate a new command or run the entry URL again.'
+            : 'Unauthorized: invalid temporary signature.';
+
+        return new NextResponse(
+          `Write-Host ${psSingleQuote(reasonMsg)} -ForegroundColor Red\n`,
+          {
+            status: 401,
+            headers: TEXT_HEADERS,
+          }
+        );
+      }
       effectiveExp = verification.exp;
-    } else if (allowPublicScriptAccess()) {
+    } else if (!requireSignedEntry() || allowPublicScriptAccess()) {
+      // Direct terminal entry (`iex (irm https://domain)` or `/s`):
+      // Mint a fresh short-lived session signature for downstream menu/script/file requests.
       effectiveExp = Math.floor(Date.now() / 1000) + getDefaultSignedUrlTtlSeconds();
     } else {
       const reasonMsg =
-        verification.reason === 'expired'
-          ? 'This temporary link has expired. Please generate a new command from the admin panel.'
-          : 'Unauthorized: a valid temporary signature is required.';
+        'Unauthorized: a valid temporary signature is required (REQUIRE_SIGNED_ENTRY=true).';
 
       return new NextResponse(
         `Write-Host ${psSingleQuote(reasonMsg)} -ForegroundColor Red\n`,

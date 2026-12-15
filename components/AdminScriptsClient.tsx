@@ -45,6 +45,7 @@ const TTL_OPTIONS: ReadonlyArray<{ seconds: number; labelKey: TranslationKey }> 
 export function AdminScriptsClient({
   initialScripts,
   initialCategories,
+  appUrl,
 }: AdminScriptsClientProps) {
   const router = useRouter();
   const { language, t } = useLanguage();
@@ -54,9 +55,19 @@ export function AdminScriptsClient({
   const [showCategoryModal, setShowCategoryModal] = useState(false);
   const [ttlSeconds, setTtlSeconds] = useState<number>(3600);
   const [signingKey, setSigningKey] = useState<string | null>(null);
-  const [lastMenuCommand, setLastMenuCommand] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ScriptListItem | null>(null);
   const [deleting, setDeleting] = useState(false);
+
+  const directMenuCommand = `iex (irm ${appUrl})`;
+
+  const copyDirectMenuCommand = async () => {
+    try {
+      await navigator.clipboard.writeText(directMenuCommand);
+      showToast(t('commandCopied'), 'success');
+    } catch {
+      showToast(t('copyFailed'), 'error');
+    }
+  };
 
   const refreshData = () => {
     startTransition(() => {
@@ -133,12 +144,8 @@ export function AdminScriptsClient({
         return;
       }
 
-      if (target === 'menu') {
-        setLastMenuCommand(command);
-      }
-
       await navigator.clipboard.writeText(command);
-      showToast(t('commandCopied'), 'success');
+      showToast(t('signedCommandCopied'), 'success');
     } catch {
       showToast(t('copyFailed'), 'error');
     } finally {
@@ -199,7 +206,7 @@ export function AdminScriptsClient({
               onClick={() => copySignedCommand('script', script.id)}
               className="px-3 py-1.5 text-sm bg-green-600 text-white rounded hover:bg-green-700 disabled:opacity-50"
             >
-              {t('copyCommand')}
+              {t('copySignedCommand')}
             </button>
             <Link
               href={`/admin/edit/${script.id}`}
@@ -268,20 +275,29 @@ export function AdminScriptsClient({
                   {t('quickAccessDesc')}
                 </p>
                 <code className="mt-2 block overflow-x-auto bg-white px-3 py-2 rounded border border-blue-200 text-sm font-mono text-gray-900">
-                  {lastMenuCommand ?? "iex (irm '<signed-url>')"}
+                  {directMenuCommand}
                 </code>
                 <p className="mt-1.5 text-xs text-blue-700">
                   {t('signedModeHint')}
                 </p>
               </div>
-              <button
-                type="button"
-                disabled={signingKey === 'menu'}
-                onClick={() => copySignedCommand('menu')}
-                className="shrink-0 px-4 py-2 bg-blue-600 text-white text-sm font-medium rounded-md hover:bg-blue-700 disabled:opacity-50"
-              >
-                {t('copyCommand')}
-              </button>
+              <div className="flex flex-wrap sm:flex-col gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={copyDirectMenuCommand}
+                  className="px-4 py-2 bg-blue-600 text-white text-sm font-medium rounded-md hover:bg-blue-700"
+                >
+                  {t('copyCommand')}
+                </button>
+                <button
+                  type="button"
+                  disabled={signingKey === 'menu'}
+                  onClick={() => copySignedCommand('menu')}
+                  className="px-4 py-1.5 bg-white text-blue-700 border border-blue-300 text-xs font-medium rounded-md hover:bg-blue-100 disabled:opacity-50"
+                >
+                  {t('copySignedCommand')}
+                </button>
+              </div>
             </div>
           </div>
         )}

@@ -67,6 +67,7 @@ APP_URL="http://localhost:3000"
 TRUST_PROXY="false"
 MAX_UPLOAD_SIZE_BYTES="52428800"
 SIGNED_URL_TTL_SECONDS="3600"
+REQUIRE_SIGNED_ENTRY="false"
 ALLOW_PUBLIC_SCRIPT_ACCESS="false"
 ```
 
@@ -102,29 +103,29 @@ npm run build
 2. 创建分类与 PowerShell 脚本，按需勾选 `Require Admin` / `Bypass Execution Policy`
 3. 按需上传辅助文件（受 `MAX_UPLOAD_SIZE_BYTES` 限制）
 
-### 2. 安全执行脚本（临时签名 URL）
+### 2. 终端直连执行与自动临时签名
 
-默认配置下（`ALLOW_PUBLIC_SCRIPT_ACCESS=false`），所有交互式菜单、单脚本执行和文件下载链接均需使用后台生成的**临时签名 URL**（包含 `exp` 过期时间戳与作用域绑定 `sig` 签名）。
+默认配置下（`REQUIRE_SIGNED_ENTRY=false` 且 `ALLOW_PUBLIC_SCRIPT_ACCESS=false`），你可以在任意 Windows PowerShell 终端**直接执行入口命令（无需打开网页）**，服务端会自动为该次终端会话签发短时 HMAC-SHA256 临时签名，用于保护下游菜单（`/s/menu/[lang]`）、脚本执行（`/api/run/[id]`）与文件下载（`/api/files/[id]`）。
 
-**方式一：交互式菜单（推荐）**
-
-在后台点击生成并复制交互式菜单的签名命令，在 PowerShell 中运行：
+**方式一：终端直接运行交互式菜单（推荐，无需访问网页）**
 
 ```powershell
-iex (irm '<signed-url>')
-# 例如:
-iex (irm 'https://scripts.example.com/s?exp=1760000000&sig=...')
+iex (irm https://scripts.example.com)
+# 或:
+iex (irm https://scripts.example.com/s)
 ```
 
-**方式二：直接执行指定脚本**
+服务端会自动检测系统语言并下发带短时临时签名的菜单、脚本和文件会话凭据，终端全程无感执行，且过期后自动失效。
 
-在后台点击脚本卡片上的复制按钮获取该脚本专属的临时签名命令：
+**方式二：分享限时单脚本 / 菜单签名命令**
+
+若需将某个脚本或菜单限时分享给他人，可在后台选择有效期后点击「复制签名命令」：
 
 ```powershell
 iex (irm 'https://scripts.example.com/api/run/<script-id>?exp=1760000000&sig=...')
 ```
 
-> 签名链接默认有效期为 1 小时（`SIGNED_URL_TTL_SECONDS=3600`），可在 60 秒至 7 天之间调整。单个脚本的签名不可跨脚本或跨资源重放。
+> 签名链接默认有效期为 1 小时（`SIGNED_URL_TTL_SECONDS=3600`），可在 60 秒至 7 天之间调整。若希望禁止终端免签直连 `/` 和 `/s`（强制必须从后台签发入口链接），可设置 `REQUIRE_SIGNED_ENTRY=true`。
 
 ## 环境变量说明
 
@@ -138,7 +139,8 @@ iex (irm 'https://scripts.example.com/api/run/<script-id>?exp=1760000000&sig=...
 | `TRUST_PROXY` | 否 | `false` | 仅当部署在会覆写 `X-Real-IP` / `X-Forwarded-For` 的反向代理后设为 `true` |
 | `MAX_UPLOAD_SIZE_BYTES` | 否 | `52428800` (50 MB) | 单文件上传上限（字节），硬上限 1 GB |
 | `SIGNED_URL_TTL_SECONDS` | 否 | `3600` (1 小时) | 签名 URL 默认有效期（范围 60 ~ 604800 秒） |
-| `ALLOW_PUBLIC_SCRIPT_ACCESS` | 否 | `false` | 设为 `true` 时允许无签名访问脚本与文件，生产环境强烈建议保持 `false` |
+| `REQUIRE_SIGNED_ENTRY` | 否 | `false` | 设为 `true` 时强制 `/` 和 `/s` 入口本身也必须携带预签名链接；默认 `false` 支持终端直接 `iex (irm ...)` 并自动签发下游临时签名 |
+| `ALLOW_PUBLIC_SCRIPT_ACCESS` | 否 | `false` | 设为 `true` 时允许无签名访问下游脚本与文件端点，生产环境强烈建议保持 `false` |
 
 ## API 端点概览
 

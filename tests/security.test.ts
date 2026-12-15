@@ -1,6 +1,8 @@
 import path from 'node:path';
+import { NextRequest } from 'next/server';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createToken, verifyAdminPassword, verifyToken } from '@/lib/auth';
+import { generateLoaderScript } from '@/lib/script-loader';
 import {
   formatScryptHash,
   getAdminPasswordHash,
@@ -427,5 +429,48 @@ describe('lib/env and lib/auth', () => {
     // Verify fails with a different signing secret
     process.env.JWT_SECRET = 'b'.repeat(64);
     expect(await verifyToken(token)).toBeNull();
+  });
+});
+
+describe('lib/script-loader', () => {
+  beforeEach(() => {
+    process.env.JWT_SECRET = TEST_JWT_SECRET;
+    process.env.APP_URL = 'https://scripts.example.com';
+    delete process.env.REQUIRE_SIGNED_ENTRY;
+    delete process.env.ALLOW_PUBLIC_SCRIPT_ACCESS;
+    resetRateLimit('loader:direct');
+  });
+
+  it('allows direct terminal access without pre-signing by default and mints valid downstream menu signatures', async () => {
+    const req = new NextRequest('https://scripts.example.com/s');
+    const res = generateLoaderScript(req);
+
+    expect(res.status).toBe(200);
+    const body = await res.text();
+    const enMatch = body.match(/https:\/\/scripts\.example\.com\/s\/menu\/en\?exp=(\d+)&sig=([A-Za-z0-9_-]+)/);
+    const zhMatch = body.match(/https:\/\/scripts\.example\.com\/s\/menu\/zh\?exp=(\d+)&sig=([A-Za-z0-9_-]+)/);
+
+    expect(enMatch).not.toBeNull();
+    expect(zhMatch).not.toBeNull();
+    expect(verifySignature('menu:en', enMatch?.[1], enMatch?.[2]).valid).toBe(true);
+    expect(verifySignature('menu:zh', zhMatch?.[1], zhMatch?.[2]).valid).toBe(true);
+  });
+
+  it('rejects tampered or expired signatures even when direct unsigned entry is allowed', async () => {
+    const req = new NextRequest('https://scripts.example.com/s?exp=1700000000&sig=tampered_signature_value_1234567890abcdef');
+    const res = generateLoaderScript(req);
+
+    expect(res.status).toBe(401);
+  });
+
+  it('requires pre-signed entry URL when REQUIRE_SIGNED_ENTRY=true', async () => {
+    process.env.REQUIRE_SIGNED_ENTRY = 'true';
+
+    const unsignedReq = new NextRequest('https://scripts.example.com/s');
+    expect(generateLoaderScript(unsignedReq).status).toBe(401);
+
+    const signed = buildSignedUrl('https://scripts.example.com', '/s', 'menu:loader', 300);
+    const signedReq = new NextRequest(signed.url);
+    expect(generateLoaderScript(signedReq).status).toBe(200);
   });
 });
